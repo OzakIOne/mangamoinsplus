@@ -8,6 +8,9 @@ import {
 } from "@/lib/binary";
 import {
   isDownloadRequest,
+  type CbzAddPageRequest,
+  type CbzFinishRequest,
+  type CbzStartRequest,
   type ChapterInfo,
   type DownloadProgress,
   type DownloadRequest,
@@ -132,12 +135,11 @@ function planChapter(chapter: ChapterInfo): ChapterPlan {
   return chapter.site === "mangamoins" ? planMangamoins(chapter) : planRaijin(chapter);
 }
 
-function planMangamoins({ chapterSlug, totalPages, baseUrl, firstPage, pagePadding, imageExtension }: Extract<ChapterInfo, { site: "mangamoins" }>): ChapterPlan {
+function planMangamoins({ chapterSlug, totalPages, baseUrl, pagePadding, imageExtension }: Extract<ChapterInfo, { site: "mangamoins" }>): ChapterPlan {
   const padding = pagePadding && pagePadding > 0 ? pagePadding : Math.max(2, String(totalPages).length);
   const extension = imageExtension ?? ".webp";
-  const start = firstPage && firstPage > 0 ? firstPage : 1;
   const pages = Array.from({ length: totalPages }, (_, index) => {
-    const number = String(start + index).padStart(padding, "0");
+    const number = String(index + 1).padStart(padding, "0");
     return { url: `${baseUrl}${number}${extension}`, name: `page_${number}${extension}` };
   });
   return { folder: chapterSlug, pages, preferDirect: true };
@@ -169,37 +171,65 @@ function planRaijin({ mangaSlug, chapterSlug, imageUrls, baseUrl, pagePadding, i
 }
 
 async function downloadAsCbz({ tabId, plan }: { tabId: number | undefined; plan: ChapterPlan }): Promise<DownloadResult> {
-  const files: ZipFile[] = [];
-  let skipped = 0;
-  let consecutiveMisses = 0;
+  // Un service worker MV3 n'a pas URL.createObjectURL : c'est le document
+  // offscreen qui assemble l'archive. Un message runtime est plafonné à 64 Mio,
+  // donc l'archive ne peut pas transiter d'un coup et part page par page.
+  const throughOffscreen = typeof URL.createObjectURL !== "function";
+  if (throughOffscreen) await offscreenDocument.ensure();
 
-  for await (const page of chapterPages({ tabId, plan })) {
-    const bytes =
-      page.bytes ?? (await fetchImageBytes({ tabId, url: page.url, attempts: 2 }));
-    // Le compteur du lecteur peut annoncer plus de pages que le CDN n'en sert
-    // (pages publicitaires intercalées) : une page absente est sautée, pas fatale.
-    if (!bytes) {
-      skipped++;
-      consecutiveMisses++;
-      if (consecutiveMisses >= MAX_CONSECUTIVE_MISSES) break;
-      continue;
+  try {
+    const sink = throughOffscreen ? offscreenCbzSink() : memoryCbzSink();
+    await sink.start();
+    let added = 0;
+    let skipped = 0;
+    let consecutiveMisses = 0;
+
+    for await (const page of chapterPages({ tabId, plan })) {
+      const bytes = page.bytes ?? (await fetchImageBytes({ tabId, url: page.url, attempts: 2 }));
+      // Le compteur du lecteur peut annoncer plus de pages que le CDN n'en sert
+      // (pages publicitaires intercalées) : une page absente est sautée, pas fatale.
+      if (!bytes) {
+        skipped++;
+        consecutiveMisses++;
+        if (consecutiveMisses >= MAX_CONSECUTIVE_MISSES) break;
+        continue;
+      }
+      consecutiveMisses = 0;
+      try {
+        await sink.add({
+          name: zipEntryName({ index: added + 1, extension: imageExtension({ url: page.url, bytes }) }),
+          bytes,
+        });
+      } catch (error) {
+        return { downloaded: added, error: `assemblage du .cbz impossible — ${describeError(error)}` };
+      }
+      added++;
+      void reportProgress({ done: added + skipped, total: plan.pages.length });
     }
-    consecutiveMisses = 0;
-    files.push({
-      name: zipEntryName({ index: files.length + 1, extension: imageExtension({ url: page.url, bytes }) }),
-      bytes,
-    });
-    void reportProgress({ done: files.length + skipped, total: plan.pages.length });
-  }
 
-  if (files.length === 0) {
-    return { downloaded: 0, error: `Aucune page récupérable pour ce chapitre.${failureDetail()}` };
-  }
+    if (added === 0) {
+      return { downloaded: 0, error: `Aucune page récupérable pour ce chapitre.${failureDetail()}` };
+    }
 
-  const filename = `${plan.folder}.cbz`;
-  const delivery = await deliverFile({ bytes: createZip({ files }), filename, mime: CBZ_MIME });
-  if (!delivery.ok) return { downloaded: files.length, error: delivery.error };
-  return { downloaded: files.length, file: filename, ...(skipped > 0 ? { skipped } : {}) };
+    const filename = `${plan.folder}.cbz`;
+    let blobUrl: string;
+    try {
+      blobUrl = await sink.finish();
+    } catch (error) {
+      return { downloaded: added, error: `création du .cbz impossible — ${describeError(error)}` };
+    }
+
+    try {
+      const delivery = await downloadAndWait({ url: blobUrl, filename, expectImage: false });
+      if (!delivery.ok) return { downloaded: added, error: delivery.error };
+    } finally {
+      await sink.release(blobUrl);
+    }
+
+    return { downloaded: added, file: filename, ...(skipped > 0 ? { skipped } : {}) };
+  } finally {
+    if (throughOffscreen) offscreenDocument.reset();
+  }
 }
 
 async function downloadAsImages({ tabId, plan }: { tabId: number | undefined; plan: ChapterPlan }): Promise<DownloadResult> {
@@ -388,25 +418,28 @@ async function reportProgress({ done, total }: { done: number; total: number }):
   await browser.runtime.sendMessage(progress).catch(() => undefined);
 }
 
-async function deliverFile({
-  bytes,
-  filename,
-  mime,
-}: {
-  bytes: Bytes;
-  filename: string;
-  mime: string;
-}): Promise<{ ok: boolean; error?: string }> {
-  if (typeof URL.createObjectURL === "function") {
-    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-    try {
-      return await downloadAndWait({ url, filename, expectImage: false });
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  }
-  return deliverFileThroughOffscreen({ bytes, filename, mime });
+interface CbzSink {
+  start: () => Promise<void>;
+  add: (file: ZipFile) => Promise<void>;
+  finish: () => Promise<string>;
+  release: (url: string) => Promise<void>;
 }
+
+const memoryCbzSink = (): CbzSink => {
+  const files: ZipFile[] = [];
+  return {
+    start: async () => {
+      files.length = 0;
+    },
+    add: async (file) => {
+      files.push(file);
+    },
+    finish: async () => URL.createObjectURL(new Blob([createZip({ files })], { type: CBZ_MIME })),
+    release: async (url) => {
+      URL.revokeObjectURL(url);
+    },
+  };
+};
 
 const offscreenDocument: OffscreenDocument = {
   async ensure() {
@@ -424,50 +457,33 @@ const offscreenDocument: OffscreenDocument = {
   },
 };
 
-async function withOffscreenDocument<T>(run: () => Promise<T>): Promise<T> {
-  try {
-    await offscreenDocument.ensure();
-    return await run();
-  } finally {
-    offscreenDocument.reset();
-  }
-}
-
-async function deliverFileThroughOffscreen({
-  bytes,
-  filename,
-  mime,
-}: {
-  bytes: Bytes;
-  filename: string;
-  mime: string;
-}): Promise<{ ok: boolean; error?: string }> {
-  return withOffscreenDocument(async () => {
-    let response: unknown;
-    try {
-      response = await browser.runtime.sendMessage({
-        type: "CREATE_BLOB_URL",
-        base64: bytesToBase64(bytes),
-        mime,
-      });
-    } catch (error) {
-      return {
-        ok: false,
-        error: `transmission du fichier au document offscreen impossible (${describeError(error)}). Réessaie en mode « images séparées ».`,
+const offscreenCbzSink = (): CbzSink => {
+  const send = (message: unknown): Promise<unknown> => browser.runtime.sendMessage(message);
+  return {
+    start: async () => {
+      const request: CbzStartRequest = { type: "CBZ_START" };
+      await send(request);
+    },
+    add: async (file) => {
+      const request: CbzAddPageRequest = {
+        type: "CBZ_ADD_PAGE",
+        name: file.name,
+        base64: bytesToBase64(file.bytes),
       };
-    }
-
-    const blobUrl = readBlobUrl(response);
-    if (!blobUrl) return { ok: false, error: "le document offscreen n'a pas pu assembler le fichier" };
-
-    try {
-      return await downloadAndWait({ url: blobUrl, filename, expectImage: false });
-    } finally {
-      const revoke: RevokeBlobUrlRequest = { type: "REVOKE_BLOB_URL", url: blobUrl };
-      await browser.runtime.sendMessage(revoke).catch(() => undefined);
-    }
-  });
-}
+      await send(request);
+    },
+    finish: async () => {
+      const request: CbzFinishRequest = { type: "CBZ_FINISH", mime: CBZ_MIME };
+      const url = readBlobUrl(await send(request));
+      if (!url) throw new Error("le document offscreen n'a pas renvoyé d'URL blob");
+      return url;
+    },
+    release: async (url) => {
+      const request: RevokeBlobUrlRequest = { type: "REVOKE_BLOB_URL", url };
+      await send(request).catch(() => undefined);
+    },
+  };
+};
 
 const readBlobUrl = (value: unknown): string | undefined => {
   if (typeof value !== "object" || value === null) return undefined;

@@ -7,8 +7,7 @@ export default defineContentScript({
     browser.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
       if (!isMessage(message)) return undefined;
       if (message.type === "GET_CHAPTER_INFO") {
-        const data = getChapterInfo();
-        sendResponse(data);
+        void getChapterInfo().then(sendResponse);
         return true;
       }
       // Le background ne peut pas toujours télécharger les images directement
@@ -34,12 +33,12 @@ const isMessage = (
   return "type" in message && typeof Reflect.get(message, "type") === "string";
 };
 
-function getChapterInfo(): ChapterInfo | null {
+const getChapterInfo = async (): Promise<ChapterInfo | null> => {
   const url = window.location.href;
   if (/mangamoins\.com/.test(url)) return getMangamoinsInfo();
   if (/raijin-scans\.fr/.test(url)) return getRaijinInfo(url);
   return null;
-}
+};
 
 async function fetchAsDataURL(url: string): Promise<string> {
   const res = await fetch(url, { credentials: "include" });
@@ -52,55 +51,77 @@ async function fetchAsDataURL(url: string): Promise<string> {
   return `data:${imageMime(extension)};base64,${bytesToBase64(bytes)}`;
 }
 
-function getMangamoinsInfo(): ChapterInfo | null {
-  const url = window.location.href;
-  const match = url.match(/\/scan\/([^/?#]+)/);
+const MANGAMOINS_PAGE_PADDING = 2;
+
+interface MangamoinsScanInfo {
+  pageNumbers: number;
+  pagesBaseUrl: string;
+}
+
+const getMangamoinsInfo = async (): Promise<ChapterInfo | null> => {
+  const match = window.location.href.match(/\/scan\/([^/?#]+)/);
   if (!match) return null;
   const chapterSlug = match[1];
-  const totalPages = Number(document.getElementById("readerTotalPages")?.textContent);
-  if (!Number.isFinite(totalPages) || totalPages < 1) return null;
 
-  const source = findMangamoinsPageSource();
-  if (!source) return null;
+  // Ni le compteur du lecteur ni l'image affichée ne donnent le plan du CDN :
+  // le compteur inclut les pages publicitaires intercalées, et le lecteur
+  // restaure la position de lecture, donc l'image affichée peut être la
+  // dernière page. L'API du site donne le vrai nombre d'images et leur dossier.
+  const scan = await fetchMangamoinsScan(chapterSlug);
+  const readerImage = findMangamoinsReaderImage();
+  const totalPages = scan?.pageNumbers ?? readerPageCount();
+  const baseUrl = scan?.pagesBaseUrl ?? readerImage?.baseUrl;
+  if (!totalPages || !baseUrl) return null;
 
   return {
     site: "mangamoins",
     chapterSlug,
     totalPages,
-    baseUrl: source.baseUrl,
-    firstPage: source.firstPage,
-    pagePadding: source.pagePadding,
-    imageExtension: source.imageExtension,
+    baseUrl,
+    pagePadding: MANGAMOINS_PAGE_PADDING,
+    imageExtension: readerImage?.extension ?? ".webp",
   };
-}
+};
 
-/**
- * Les pages vivent sur un CDN dédié, sous la forme `<base>/<hash>/01.webp`.
- * On lit la largeur réelle et le numéro de la page affichée plutôt que de les
- * déduire du nombre total de pages : le compteur du lecteur inclut les pages
- * publicitaires intercalées, pas le CDN.
- */
-function findMangamoinsPageSource():
-  | { baseUrl: string; firstPage: number; pagePadding: number; imageExtension: string }
-  | null {
+const fetchMangamoinsScan = async (chapterSlug: string): Promise<MangamoinsScanInfo | null> => {
+  try {
+    const response = await fetch(`/api/v1/scan?slug=${encodeURIComponent(chapterSlug)}`, {
+      credentials: "include",
+    });
+    if (!response.ok) return null;
+    return readMangamoinsScan(await response.json());
+  } catch {
+    return null;
+  }
+};
+
+const readMangamoinsScan = (payload: unknown): MangamoinsScanInfo | null => {
+  if (typeof payload !== "object" || payload === null) return null;
+  const pageNumbers: unknown = Reflect.get(payload, "pageNumbers");
+  const pagesBaseUrl: unknown = Reflect.get(payload, "pagesBaseUrl");
+  if (typeof pageNumbers !== "number" || !Number.isInteger(pageNumbers) || pageNumbers < 1) return null;
+  if (typeof pagesBaseUrl !== "string" || pagesBaseUrl.length === 0) return null;
+  return { pageNumbers, pagesBaseUrl };
+};
+
+const readerPageCount = (): number =>
+  Number(document.getElementById("readerTotalPages")?.textContent);
+
+/** Les pages vivent sur un CDN dédié, sous la forme `<base>/<hash>/01.webp`. */
+const findMangamoinsReaderImage = (): { baseUrl: string; extension: string } | null => {
   const readers = document.querySelectorAll<HTMLImageElement>(
     "img.reader-manga-page, .reader-image-wrapper img, img[src*='.webp']",
   );
-  const numbered = /^(.*\/)(\d+)\.(webp|png|jpe?g|gif|avif)(?:[?#].*)?$/i;
+  const numbered = /^(.*\/)\d+\.(webp|png|jpe?g|gif|avif)(?:[?#].*)?$/i;
 
   for (const image of readers) {
     const candidate = image.currentSrc || image.src;
     const match = candidate.match(numbered);
     if (!match) continue;
-    return {
-      baseUrl: match[1],
-      firstPage: Number(match[2]),
-      pagePadding: match[2].length,
-      imageExtension: `.${match[3].toLowerCase()}`,
-    };
+    return { baseUrl: match[1], extension: `.${match[2].toLowerCase()}` };
   }
   return null;
-}
+};
 
 function getRaijinInfo(url: string): ChapterInfo | null {
   // Le slug du chapitre peut contenir un suffixe pour les chapitres découpés :

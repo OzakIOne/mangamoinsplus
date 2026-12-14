@@ -5,7 +5,6 @@ interface MangamoinsChapter {
   chapterSlug: string;
   totalPages: number;
   baseUrl: string;
-  firstPage?: number;
   pagePadding?: number;
   imageExtension?: string;
 }
@@ -56,9 +55,18 @@ export interface FetchImageResponse {
   error?: string;
 }
 
-export interface CreateBlobUrlRequest {
-  type: "CREATE_BLOB_URL";
+export interface CbzStartRequest {
+  type: "CBZ_START";
+}
+
+export interface CbzAddPageRequest {
+  type: "CBZ_ADD_PAGE";
+  name: string;
   base64: string;
+}
+
+export interface CbzFinishRequest {
+  type: "CBZ_FINISH";
   mime: string;
 }
 
@@ -88,10 +96,21 @@ export const isDownloadProgress = (value: unknown): value is DownloadProgress =>
   return "type" in value && Reflect.get(value, "type") === "DOWNLOAD_PROGRESS";
 };
 
-export const isCreateBlobUrlRequest = (value: unknown): value is CreateBlobUrlRequest => {
+export const isCbzStartRequest = (value: unknown): value is CbzStartRequest => {
   if (typeof value !== "object" || value === null) return false;
-  if (!("type" in value) || Reflect.get(value, "type") !== "CREATE_BLOB_URL") return false;
-  return hasStringField(value, "base64") && hasStringField(value, "mime");
+  return "type" in value && Reflect.get(value, "type") === "CBZ_START";
+};
+
+export const isCbzAddPageRequest = (value: unknown): value is CbzAddPageRequest => {
+  if (typeof value !== "object" || value === null) return false;
+  if (!("type" in value) || Reflect.get(value, "type") !== "CBZ_ADD_PAGE") return false;
+  return hasStringField(value, "name") && hasStringField(value, "base64");
+};
+
+export const isCbzFinishRequest = (value: unknown): value is CbzFinishRequest => {
+  if (typeof value !== "object" || value === null) return false;
+  if (!("type" in value) || Reflect.get(value, "type") !== "CBZ_FINISH") return false;
+  return hasStringField(value, "mime");
 };
 
 export const isRevokeBlobUrlRequest = (value: unknown): value is RevokeBlobUrlRequest => {
